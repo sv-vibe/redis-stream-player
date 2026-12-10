@@ -1,0 +1,8 @@
+# Recording and playback verification plan
+
+The former Decisions list and Compose-to-Kubernetes migration note are superseded here. The checked-in integration harness currently uses Compose. The [decision index](adr/README.md) records the source baseline `025a0a0f613c95e8bce6c68a8455f4cdf10deb00`.
+
+1. Run `uv run pytest tests/test_io.py tests/test_recorder.py tests/test_tools.py tests/test_tui.py` on a complete capture and one with a truncated tail. Verify append, rotation, inclusive ID cuts, interactive time bounds, info totals and both exports.
+2. Run `uv run pytest tests/test_cli.py tests/test_config.py tests/test_instances.py tests/test_player.py`. Use temporary user settings and check that a read instance cannot authorize writes, a permitted target receives new IDs, and batches preserve speed, filtering and renaming.
+3. With a task-owned Redis, exercise the [integration harness](../integration/integration_test.sh) and the [real Redis cases](../tests/test_integration.py). Check per-stream payloads in the replay DB and retained IDs in the recording. A missing-service skip leaves live behavior unverified.
+4. For the pending migration to Kubernetes, keep real Redis and CLI coverage on private, quota-limited project namespaces with a LimitRange, owned teardown and `kubectl port-forward` for host access. Use the default storage class or `emptyDir` and recreate the namespace after a restart or its 48-hour sweep. Validate reproducible provisioning after cleanup and confirm the quota in the sweeper report and notify the owner before retiring Compose. The [previous operations note](https://github.com/sv-vibe/redis-stream-player/blob/025a0a0f613c95e8bce6c68a8455f4cdf10deb00/DOCS.md#operations) records the original criteria.

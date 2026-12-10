@@ -271,3 +271,5 @@ uv run ruff check .                    # линтер
 uv run mypy .                          # проверка типов
 uv run lint-imports && uv run vulture  # слои импортов и мёртвый код
 ```
+
+[Архитектурные решения](docs/adr/README.md) · [План проверки](docs/current-plan.md)

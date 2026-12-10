@@ -131,8 +131,7 @@ Adding a module:
 - `RecordReader` stops silently (warning only) at a truncated tail record.
 - Default whitelist `["redis"]` means `play` against `localhost` fails until `setup play-hosts add localhost`.
 - Dev Redis is on host port 6389, not 6379; the default Hydra preset uses 6379.
-- Local test infrastructure is due to move from Compose to a private Redis in a project-owned
-  Kubernetes namespace; see DOCS.md "Operations".
+- The [current verification plan](docs/current-plan.md) records the private Redis migration criteria.
 
 ## Working agreement
 - At the start of work, state the worktree path, the current branch and its relation to the default branch; say when remote refs were not fetched.

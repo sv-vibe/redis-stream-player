@@ -43,13 +43,7 @@ Read on demand. Rules and checks live in [AGENTS.md](AGENTS.md); the Russian use
 
 ## Decisions
 
-No numbered decision records exist. Binding choices:
-
-- Layered architecture enforced by import-linter; `models` is a pure domain layer.
-- `play` is gated by a host whitelist; read instances are never used for writing.
-- `setup` uses argparse; data commands use Hydra with hydra-zen programmatic config (no YAML config dir).
-- Recordings are headerless, append-only, crash-safe streams (flush per record, fsync on rotate/close).
-- Replay assigns new IDs (`*`) and reproduces original inter-message timing scaled by `speed`.
+Current records cover the [recording format, connection ownership and replay timing](docs/adr/README.md). [Verification and infrastructure plan](docs/current-plan.md)
 
 ## Interfaces and contracts
 
@@ -118,17 +112,7 @@ backend hatchling; wheel packages `src/boomrdbox`.
 - Recovery: an interrupted recording is readable up to the last complete record; truncate or
   convert it as usual. A failed pipeline command during play is logged per command and replay
   continues.
-- Infrastructure migration (pending): the repo does not use the shared k8s-infra service stands,
-  but its Compose Redis must be replaced by a private Redis deployed in a project-owned namespace
-  (distinct prefix such as `<project>-it-<id>`, never `default`, `kube-*` or platform namespaces),
-  with its own manifests, `ResourceQuota`, `LimitRange` and owned teardown; use the default
-  storage class or `emptyDir`; reach it from the host with `kubectl port-forward`. Namespaces are
-  swept 48 h after creation or after a PC/Docker Desktop restart, so tooling must recreate them.
-  Keep real Redis integration and CLI coverage against the new environment; absent-service skips
-  do not count. The end state has no Compose dependency. Platform rules: the `AGENTS.md` and
-  `DOCS.md` of the k8s-infra repository. Done when verification passes against it,
-  the owner is told, and the sweeper report shows its namespaces with a quota (a missing quota
-  means incomplete); then remove this bullet and the AGENTS.md pitfall.
+- The [current verification plan](docs/current-plan.md) supersedes the earlier infrastructure migration checklist.
 
 ## Tracker
 

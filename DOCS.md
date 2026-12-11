@@ -10,10 +10,11 @@ Read on demand. Rules and checks live in [AGENTS.md](AGENTS.md); the Russian use
   `config_path=None`. Errors are caught by `_run_safe`: exit 1 on fatal error, 130 on interrupt.
 - **record**: `Recorder` resolves `instance=<name>` via `instances.get_instance` (optionally
   opening an `ssh -L` tunnel with `io.create_tunneled_redis`, command logged), then loops
-  `XREAD block=1000` over the configured streams starting at `$` (or `0-0` with
+  `XREAD block=1000` over the configured streams starting at the last entry captured for each stream (or `0-0` with
   `from_beginning=true`). Each message goes through `RecordWriter.write`. Stops on SIGINT/SIGTERM,
   `max_duration` (s) or `max_size_mb`. `rotate_key` starts a daemon thread that SUBSCRIBEs to that
   channel; any message sets a flag and the writer rotates to `<stem>_<YYYYmmddTHHMMSS><ext>` (UTC).
+  A numeric suffix disambiguates rotations in the same second.
   The subscriber reconnects on `RedisError`. A status line is logged every 60 s.
 - **play**: `Player.run()` checks the play-host whitelist first, connects and pings, then a
   producer thread reads the file, drops `exclude_streams`, applies `rename_streams`, sorts each
@@ -23,10 +24,11 @@ Read on demand. Rules and checks live in [AGENTS.md](AGENTS.md); the Russian use
   sleep. Field values that are not `str`/`bytes` are stringified.
 - **convert**: reads all records into memory and writes a pyarrow table, Parquet or CSV. Columns:
   `stream_name`, `message_id`, `timestamp_ms`, then the union of field keys sorted, missing values
-  null. No output file when the input has no records.
+  null. A payload field that collides with metadata gains a `payload.` prefix, repeated until
+  the column name is unique. All other payload names keep their spelling. No output file when the input has no records.
 - **truncate**: keeps records with `from_id <= id <= to_id` (each bound optional; `from_id > to_id`
   is an error). `auto_start=true` sets `from_id` to the latest first-message ID across streams;
-  an explicit `from_id` overrides it. `interactive=true` opens the Textual timeline (`tui.py`).
+  the output must be a new file. An explicit `from_id` overrides it. `interactive=true` opens the Textual timeline (`tui.py`).
 - **info**: scans the file and prints per-stream statistics.
 - **setup**: `add|remove|list` read instances; `play-hosts add|remove|list` the whitelist;
   `add --interactive` opens a Textual form.
@@ -52,7 +54,7 @@ Current records cover the [recording format, connection ownership and replay tim
 A plain concatenation of msgpack arrays `[stream_name: str, message_id: "ms-seq", fields: map]`,
 packed with `use_bin_type=True`, no header or version. Readers unpack with `raw=False`; a
 malformed element (not a 3-item list) is skipped with a warning; a truncated tail ends reading
-with a warning. The writer opens in append mode.
+with a warning. Recording appends; truncation exclusively creates its destination. Binary field values that cannot be decoded as UTF-8 are stored as msgpack binary and replayed byte for byte.
 
 ### Hydra config keys (defaults)
 

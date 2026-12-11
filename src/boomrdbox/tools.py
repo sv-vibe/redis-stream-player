@@ -13,6 +13,7 @@ from boomrdbox.models import (
     ConvertConf,
     InfoConf,
     MessageID,
+    StreamRecord,
     TruncateConf,
 )
 
@@ -45,19 +46,12 @@ class Converter:
             disable=not self._conf.verbose,
         )
 
-        rows: list[dict[str, Any]] = []
+        rows: list[StreamRecord] = []
         all_field_keys: set[str] = set()
 
         for record in reader:
-            row: dict[str, Any] = {
-                "stream_name": record.stream_name,
-                "message_id": str(record.message_id),
-                "timestamp_ms": record.message_id.ms,
-            }
-            for k, v in record.fields.items():
-                row[k] = v
-                all_field_keys.add(k)
-            rows.append(row)
+            rows.append(record)
+            all_field_keys.update(record.fields)
             progress.update(1)
 
         progress.close()
@@ -76,15 +70,23 @@ class Converter:
             "message_id": [],
             "timestamp_ms": [],
         }
+        reserved = set(columns) | all_field_keys
+        field_columns = {}
         for key in sorted(all_field_keys):
-            columns[key] = []
+            label = key
+            if label in columns:
+                while label in reserved:
+                    label = f"payload.{label}"
+            reserved.add(label)
+            columns[label] = []
+            field_columns[key] = label
 
-        for row in rows:
-            columns["stream_name"].append(row["stream_name"])
-            columns["message_id"].append(row["message_id"])
-            columns["timestamp_ms"].append(row["timestamp_ms"])
-            for key in sorted(all_field_keys):
-                columns[key].append(row.get(key))
+        for record in rows:
+            columns["stream_name"].append(record.stream_name)
+            columns["message_id"].append(str(record.message_id))
+            columns["timestamp_ms"].append(record.message_id.ms)
+            for key, label in field_columns.items():
+                columns[label].append(record.fields.get(key))
 
         table = pa.table(columns)
 
@@ -146,7 +148,7 @@ class Truncator:
 
         count = 0
         skipped = 0
-        with RecordWriter(self._conf.output) as writer:
+        with RecordWriter(self._conf.output, exclusive=True) as writer:
             for record in reader:
                 if from_id is not None and record.message_id < from_id:
                     skipped += 1

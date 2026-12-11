@@ -122,9 +122,7 @@ class Recorder:
 
         logger.info(f"Recording streams: {', '.join(stream_keys)}")
 
-        last_ids: dict[str, str] = {}
-        for key in stream_keys:
-            last_ids[key] = "0-0" if self._conf.from_beginning else "$"
+        last_ids = self._starting_cursors(self._client, stream_keys)
 
         start_time = time.monotonic()
 
@@ -160,6 +158,21 @@ class Recorder:
         logger.info(
             f"Recording complete: {writer.count} messages in {total_elapsed:.1f}s, file: {writer.path}",
         )
+
+    def _starting_cursors(self, client: redis_lib.Redis[bytes], stream_keys: dict[str, Any]) -> dict[str, str]:
+        """Resolve concrete per-stream positions before the recording loop."""
+        last_ids = dict.fromkeys(stream_keys, "0-0")
+        if not self._conf.from_beginning:
+            # Snapshot all tails together. Reusing "$" after a different stream
+            # wakes XREAD can skip messages that arrived between reads.
+            with client.pipeline(transaction=True) as pipe:
+                for key in stream_keys:
+                    pipe.xrevrange(key, count=1)
+                tails = pipe.execute()
+            for key, entries in zip(stream_keys, tails, strict=True):
+                if entries:
+                    last_ids[key] = str(MessageID.parse(entries[0][0]))
+        return last_ids
 
     def _check_limits(
         self,
@@ -301,8 +314,10 @@ class Recorder:
                 try:
                     for k, v in fields_raw.items():
                         key_str = k.decode() if isinstance(k, bytes) else str(k)
-                        val = v.decode() if isinstance(v, bytes) else v
-                        fields[key_str] = val
+                        try:
+                            fields[key_str] = v.decode() if isinstance(v, bytes) else v
+                        except UnicodeDecodeError:
+                            fields[key_str] = v
                 except (UnicodeDecodeError, AttributeError):
                     logger.exception(
                         f"Failed to decode fields for {stream_name}/{msg_id_str}",

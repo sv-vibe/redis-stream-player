@@ -147,3 +147,47 @@ class TestInfo:
 
         captured = capsys.readouterr()
         assert "No records found" in captured.out
+
+
+def test_truncate_rejects_all_existing_destinations(sample_msgpack, tmp_path):
+    original = sample_msgpack.read_bytes()
+    out = tmp_path / "out.msgpack"
+    conf = TruncateConf(input=str(sample_msgpack), output=str(out), from_id="1709312000300-0")
+    Truncator(conf).run()
+    selection = out.read_bytes()
+    with pytest.raises(FileExistsError):
+        Truncator(conf).run()
+    assert out.read_bytes() == selection
+    alias = tmp_path / "alias.msgpack"
+    alias.hardlink_to(sample_msgpack)
+    for dest in (sample_msgpack, alias):
+        with pytest.raises(FileExistsError):
+            Truncator(TruncateConf(input=str(sample_msgpack), output=str(dest))).run()
+    assert sample_msgpack.read_bytes() == original
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "csv"])
+def test_export_colliding_fields(fmt, tmp_path):
+    from pyarrow import csv, parquet
+
+    from boomrdbox.io import RecordWriter
+    from boomrdbox.models import StreamRecord
+
+    source = tmp_path / "source.msgpack"
+    names = ["message_id", "stream_name", "timestamp_ms", "payload.message_id"]
+    with RecordWriter(source) as writer:
+        for i in range(3):
+            writer.write(StreamRecord("source", MessageID(i + 1), {key: f"{key}-{i}" for key in names}))
+    dest = tmp_path / f"output.{fmt}"
+    Converter(ConvertConf(input=str(source), output=str(dest), format=fmt)).run()
+    table = parquet.read_table(dest) if fmt == "parquet" else csv.read_csv(dest)
+    rows = table.to_pylist()
+    assert len(rows) == 3
+    for i, row in enumerate(rows):
+        assert row["message_id"] == f"{i + 1}-0"
+        assert row["stream_name"] == "source"
+        assert row["timestamp_ms"] == i + 1
+        assert row["payload.message_id"] == f"payload.message_id-{i}"
+        assert row["payload.payload.message_id"] == f"message_id-{i}"
+        assert row["payload.stream_name"] == f"stream_name-{i}"
+        assert row["payload.timestamp_ms"] == f"timestamp_ms-{i}"

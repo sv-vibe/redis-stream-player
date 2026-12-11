@@ -307,3 +307,38 @@ class TestXreadErrorRecovery:
         conf = _make_record_conf(tmp_path)
         recorder = Recorder(conf)
         recorder.run()
+
+
+@patch("boomrdbox.recorder.create_redis")
+def test_record_tail_keeps_quiet_stream_cursor_and_binary_payload(mock_create, tmp_path):
+    from boomrdbox.player import Player
+
+    client = mock_create.return_value
+    pipe = client.pipeline.return_value.__enter__.return_value
+    pipe.execute.return_value = [[(b"9-0", {})], []]
+    conf = _make_record_conf(tmp_path, from_beginning=False, streams=["active", "quiet"])
+    recorder = Recorder(conf)
+    cursors = []
+
+    def xread(**kwargs):
+        cursors.append(kwargs["streams"])
+        if len(cursors) == 1:
+            return [(b"active", [(b"10-0", {b"v": b"text"})])]
+        if len(cursors) == 2:
+            return None
+        if len(cursors) == 3:
+            return [(b"quiet", [(b"11-0", {b"v": bytes.fromhex("ffd8ffd9")})])]
+        recorder._running = False  # noqa: SLF001
+        return None
+
+    client.xread.side_effect = xread
+    recorder.run()
+    assert cursors == [
+        {"active": "9-0", "quiet": "0-0"},
+        {"active": "10-0", "quiet": "0-0"},
+        {"active": "10-0", "quiet": "0-0"},
+        {"active": "10-0", "quiet": "11-0"},
+    ]
+    text, binary = list(RecordReader(conf.output))
+    assert text.fields["v"] == "text"
+    assert Player._prepare_fields(MagicMock(), binary)["v"] == bytes.fromhex("ffd8ffd9")  # noqa: SLF001

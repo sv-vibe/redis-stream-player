@@ -165,10 +165,11 @@ class RecordWriter:
     Append-only, crash-safe: each record is packed individually and flushed.
     """
 
-    def __init__(self, path: str | Path) -> None:
-        """Initialize writer with the given file path."""
-        self._path = Path(path)
-        self._file = self._path.open("ab")
+    def __init__(self, path: str | Path, *, exclusive: bool = False) -> None:
+        """Open an appendable recording, or exclusively create a new destination."""
+        self._base_path = Path(path)
+        self._path = self._base_path
+        self._file = self._path.open("xb" if exclusive else "ab")
         self._packer = msgpack.Packer(use_bin_type=True)
         self._count = 0
         logger.debug(f"RecordWriter opened: {self._path}")
@@ -204,15 +205,21 @@ class RecordWriter:
         logger.debug(f"Closing {self._path} ({self._count} records)")
         self._file.flush()
         os.fsync(self._file.fileno())
-        self._file.close()
-
-        stem = self._path.stem
-        ext = self._path.suffix
-        parent = self._path.parent
         timestamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S")
-        self._path = parent / f"{stem}_{timestamp}{ext}"
-
-        self._file = self._path.open("ab")
+        base = self._base_path
+        sequence = 0
+        while True:
+            suffix = f"_{sequence}" if sequence else ""
+            candidate = base.with_name(f"{base.stem}_{timestamp}{suffix}{base.suffix}")
+            try:
+                new_file = candidate.open("xb")
+            except FileExistsError:
+                sequence += 1
+                continue
+            break
+        self._file.close()
+        self._path = candidate
+        self._file = new_file
         self._count = 0
         logger.debug(f"Opened new file: {self._path}")
         return str(self._path)

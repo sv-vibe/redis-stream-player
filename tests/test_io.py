@@ -98,3 +98,16 @@ class TestParseStreamConfigs:
     def test_invalid_type(self):
         with pytest.raises(TypeError):
             parse_stream_configs([42])
+
+
+def test_many_rotations_keep_separate_readable_segments(tmp_msgpack):
+    segments = [tmp_msgpack]
+    with RecordWriter(tmp_msgpack) as writer:
+        for i in range(32):
+            writer.write(StreamRecord("s", MessageID(i), {"value": str(i)}))
+            segments.append(Path(writer.rotate()))
+        writer.write(StreamRecord("s", MessageID(32), {}))
+    assert len(set(segments)) == 33
+    for i, segment in enumerate(segments):
+        assert segment.stem.startswith(tmp_msgpack.stem)
+        assert [r.message_id for r in RecordReader(segment)] == [MessageID(i)]

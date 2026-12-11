@@ -271,3 +271,19 @@ class TestInfoTool:
         captured = capsys.readouterr()
         assert "sensor:imu" in captured.out
         assert "sensor:gps" in captured.out
+
+
+@pytest.mark.integration
+@patch("boomrdbox.player.load_allowed_play_hosts", return_value=[_REDIS_HOST])
+def test_binary_record_replay(_hosts, record_redis, play_redis, tmp_path):
+    key = "sensor:camera"
+    record_redis.xadd(key, {"frame": "text"}, id="100-0")
+    binary = bytes.fromhex("ffd8ffd9")
+    record_redis.xadd(key, {"frame": binary}, id="101-0")
+    conf = _record_conf(tmp_path, streams=StreamsConf(streams=[key]), max_duration=0.25)
+    Recorder(conf).run()
+    records = list(RecordReader(conf.output))
+    assert [str(r.message_id) for r in records] == ["100-0", "101-0"]
+    assert [r.fields["frame"] for r in records] == ["text", binary]
+    Player(_play_conf(conf.output)).run()
+    assert [fields[b"frame"] for _, fields in play_redis.xrange(key)] == [b"text", binary]

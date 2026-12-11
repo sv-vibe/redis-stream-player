@@ -1,0 +1,140 @@
+# boomrdbox reference
+
+Read on demand. Rules and checks live in [AGENTS.md](AGENTS.md); the Russian user guide is
+[README.md](README.md).
+
+## Architecture and data flow
+
+- `cli.main()` dispatches on `argv[1]`: `setup` goes to argparse (`_setup_command`); `record`,
+  `play`, `convert`, `truncate` and `info` pop the subcommand and run a hydra-zen task with
+  `config_path=None`. Errors are caught by `_run_safe`: exit 1 on fatal error, 130 on interrupt.
+- **record**: `Recorder` resolves `instance=<name>` via `instances.get_instance` (optionally
+  opening an `ssh -L` tunnel with `io.create_tunneled_redis`, command logged), then loops
+  `XREAD block=1000` over the configured streams starting at the last entry captured for each stream (or `0-0` with
+  `from_beginning=true`). Each message goes through `RecordWriter.write`. Stops on SIGINT/SIGTERM,
+  `max_duration` (s) or `max_size_mb`. `rotate_key` starts a daemon thread that SUBSCRIBEs to that
+  channel; any message sets a flag and the writer rotates to `<stem>_<YYYYmmddTHHMMSS><ext>` (UTC).
+  A numeric suffix disambiguates rotations in the same second.
+  The subscriber reconnects on `RedisError`. A status line is logged every 60 s.
+- **play**: `Player.run()` checks the play-host whitelist first, connects and pings, then a
+  producer thread reads the file, drops `exclude_streams`, applies `rename_streams`, sorts each
+  batch (`batch_size`, default 1000) by message ID and enqueues it on a queue bounded by
+  `prefetch`. The consumer replays with delays `min(delta_ms/1000/speed, max_delay)` between
+  consecutive IDs, pipelines `XADD <stream> * <fields>` (non-transactional) and flushes before each
+  sleep. Field values that are not `str`/`bytes` are stringified.
+- **convert**: reads all records into memory and writes a pyarrow table, Parquet or CSV. Columns:
+  `stream_name`, `message_id`, `timestamp_ms`, then the union of field keys sorted, missing values
+  null. A payload field that collides with metadata gains a `payload.` prefix, repeated until
+  the column name is unique. All other payload names keep their spelling. No output file when the input has no records.
+- **truncate**: keeps records with `from_id <= id <= to_id` (each bound optional; `from_id > to_id`
+  is an error). `auto_start=true` sets `from_id` to the latest first-message ID across streams;
+  the output must be a new file. An explicit `from_id` overrides it. `interactive=true` opens the Textual timeline (`tui.py`).
+- **info**: scans the file and prints per-stream statistics.
+- **setup**: `add|remove|list` read instances; `play-hosts add|remove|list` the whitelist;
+  `add --interactive` opens a Textual form.
+
+## Domain terms
+
+- **Recording** — msgpack file of stream messages produced by `record`.
+- **Message ID** — Redis `<ms>-<seq>`; `MessageID.parse` also accepts `<ms>` (seq 0); ordered by (ms, seq).
+- **Stream record** — `StreamRecord(stream_name, message_id, fields)`.
+- **Read instance** — named, read-only Redis connection with optional SSH tunnel, used by `record`.
+- **Play-host whitelist** — hostnames `play` may write to; default `["redis"]` (the Docker service
+  name in the devcontainer network).
+- **Rotation** — closing the current recording and continuing in a timestamp-suffixed file.
+
+## Decisions
+
+Current records cover the [recording format, connection ownership and replay timing](docs/adr/README.md). [Verification and infrastructure plan](docs/current-plan.md)
+
+## Interfaces and contracts
+
+### Recording file format
+
+A plain concatenation of msgpack arrays `[stream_name: str, message_id: "ms-seq", fields: map]`,
+packed with `use_bin_type=True`, no header or version. Readers unpack with `raw=False`; a
+malformed element (not a 3-item list) is skipped with a warning; a truncated tail ends reading
+with a warning. Recording appends; truncation exclusively creates its destination. Binary field values that cannot be decoded as UTF-8 are stored as msgpack binary and replayed byte for byte.
+
+### Hydra config keys (defaults)
+
+| Command | Keys |
+|---|---|
+| record | `redis` group (default `local`), `streams` group (default `sensors`), `output=recording.msgpack`, `instance=null`, `from_beginning=false`, `rotate_key=null`, `batch_size=100`, `max_duration=null` (>0), `max_size_mb=null` (>0), `verbose=false` |
+| play | `redis` group (default `local`), `input=recording.msgpack`, `speed=1.0`, `max_delay=60.0`, `batch_size=1000`, `prefetch=4`, `exclude_streams=[]`, `rename_streams={}`, `verbose=false` |
+| convert | `input=recording.msgpack`, `output=recording.parquet`, `format=parquet` (`parquet`/`csv`), `verbose=false` |
+| truncate | `input=recording.msgpack`, `output=truncated.msgpack`, `from_id`, `to_id`, `auto_start=false`, `interactive=false`, `verbose=false` |
+| info | `input=recording.msgpack`, `verbose=false` |
+
+- `redis` presets: `local` (host default `localhost`) and `prod` (host default `prod-redis`), both
+  reading `REDIS_HOST`, `REDIS_PORT` (default 6379), `REDIS_DB` (0), `REDIS_PASSWORD` (null).
+  `RedisConf` validates port 1–65535, db >= 0.
+- `streams` presets: `sensors` (`sensor:imu`, `sensor:gps`, `sensor:camera`) and `events`
+  (`events:user`, `events:system`, `events:audit`). Inline: `'streams.streams=[{key: mystream}]'`;
+  `io.parse_stream_configs` accepts strings or `{key: ...}` items.
+- Precedence: CLI overrides > environment variables > preset defaults.
+
+### Persistent user config
+
+`platformdirs.user_config_dir("boomrdbox")/config.toml` (Linux `~/.config/boomrdbox/config.toml`),
+written by a small built-in TOML serializer and read with `tomllib`:
+
+```toml
+[play]
+allowed_hosts = ["redis"]
+
+[instances.<name>.redis]        # host, port, db, optional password
+[instances.<name>.ssh_tunnel]   # ssh_host, ssh_port, ssh_user, optional ssh_key_file, ssh_password
+```
+
+Missing or malformed `[play].allowed_hosts` falls back to `["redis"]`.
+
+### setup CLI
+
+`boomrdbox setup add <name> --host H [--port 6379] [--db 0] [--password P] [--ssh-host H]
+[--ssh-port 22] [--ssh-user U] [--ssh-key FILE] [--interactive]`; `setup remove <name>`;
+`setup list`; `setup play-hosts add|remove <hostname>`; `setup play-hosts list` (also the default).
+Removing an unknown play host exits 1.
+
+### Version bounds
+
+Python >= 3.12; `redis>=5,<6`, `msgpack>=1,<2`, `hydra-core>=1.3,<2`, `hydra-zen>=0.13`,
+`omegaconf>=2.3`, `pydantic>=2,<3`, `pyarrow>=15`, `textual>=1,<2`, `platformdirs>=4`,
+`tqdm>=4.66`, `loguru>=0.7`. Build
+backend hatchling; wheel packages `src/boomrdbox`.
+
+## Operations
+
+- Dev Redis: `docker compose up -d` (Redis `6389:6379`, RedisInsight 5540). Record against it
+  with `redis.port=6389`. Play needs the target host in the whitelist.
+- `integration/integration_test.sh` uses `localhost:6389`, DB 0 for recording and DB 1 for
+  playback, container `redis-stream-player-redis-1`, a temp workdir and
+  `integration/truncate_cfg.yaml` (placeholders substituted at runtime). `--keep-redis` leaves
+  Redis running for inspection.
+- Recovery: an interrupted recording is readable up to the last complete record; truncate or
+  convert it as usual. A failed pipeline command during play is logged per command and replay
+  continues.
+- The [current verification plan](docs/current-plan.md) supersedes the earlier infrastructure migration checklist.
+
+## Tracker
+
+GitHub Issues in `sv-vibe/redis-stream-player` hold active work; GitHub PRs deliver. Imported issues retain `SIP-NN` for historical search.
+
+- Ticket = one issue: outcome, scope, plan where needed, acceptance checklist, selected
+  verification. Feature = parent issue holding the spec, tickets as sub-issues. Blocking = GitHub blocked-by link where available, or a qualified issue URL. Discussion = issue comments.
+- Open stages are exactly one of `stage: Triage`, `stage: Backlog`, `stage: Todo`,
+  `stage: In Progress`, and `stage: In Review`. Set `stage: In Progress` on start and
+  `stage: In Review` when implementation and verification are ready. Close as completed only after the
+  PR is merged to `main` and acceptance is met; an agent finding an issue at `stage: In Review` with a merged
+  PR checks acceptance and closes it as completed. Record executed checks and outcomes in the issue.
+- Start dependent work only once its prerequisite is verified on the base branch; dependencies
+  still order merges. Confirm a GitHub check or branch protection exists
+  before relying on it. PRs are deliveries, not a request surface.
+- Map triage roles to stage labels: `needs-triage` → `stage: Triage`, `needs-info` → `stage: Backlog`, `ready-for-agent` → `stage: Todo`, and `ready-for-human` → `stage: Triage` plus the `ready-for-human` label. `wontfix` closes as not planned with the `wontfix` label. Use one category label (`bug` or `enhancement`). Readiness never overrides blockers, verification or the human merge.
+
+## History
+
+The full pre-compression documents are in git at commit `40abd97`; read one with
+`git show 40abd97:<path>`. Removed paths: `agent.md`, `INFRA_MIGRATION.md`,
+`docs/agents/issue-tracker.md`, `docs/agents/triage-labels.md`, `.pre-commit-config.yaml`
+(also the previous `AGENTS.md` content, rewritten here).

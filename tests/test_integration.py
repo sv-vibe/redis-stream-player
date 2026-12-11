@@ -287,3 +287,33 @@ def test_binary_record_replay(_hosts, record_redis, play_redis, tmp_path):
     assert [r.fields["frame"] for r in records] == ["text", binary]
     Player(_play_conf(conf.output)).run()
     assert [fields[b"frame"] for _, fields in play_redis.xrange(key)] == [b"text", binary]
+
+
+def test_tail_records_a_previously_empty_stream_after_timeout(record_redis, tmp_path):
+    active, quiet = "sensor:active", "sensor:quiet"
+    record_redis.xadd(active, {"v": "old"}, id="100-0")
+    conf = _record_conf(tmp_path, streams=StreamsConf(streams=[active, quiet]), from_beginning=False, max_duration=2)
+    read = record_redis.xread
+    results = []
+
+    def xread(**kwargs):
+        if not results:
+            record_redis.xadd(active, {"v": "first"}, id="101-0")
+        elif len(results) == 1:
+            kwargs["block"] = 1
+        elif len(results) == 2:
+            record_redis.xadd(quiet, {"v": "second"}, id="102-0")
+        result = read(**kwargs)
+        results.append(result)
+        return result
+
+    with (
+        patch("boomrdbox.recorder.create_redis", return_value=record_redis),
+        patch.object(record_redis, "xread", xread),
+    ):
+        Recorder(conf).run()
+    assert results[1] == []
+    assert [(row.stream_name, str(row.message_id)) for row in RecordReader(conf.output)] == [
+        (active, "101-0"),
+        (quiet, "102-0"),
+    ]

@@ -311,8 +311,6 @@ class TestXreadErrorRecovery:
 
 @patch("boomrdbox.recorder.create_redis")
 def test_record_tail_keeps_quiet_stream_cursor_and_binary_payload(mock_create, tmp_path):
-    from boomrdbox.player import Player
-
     client = mock_create.return_value
     pipe = client.pipeline.return_value.__enter__.return_value
     pipe.execute.return_value = [[(b"9-0", {})], []]
@@ -341,4 +339,4 @@ def test_record_tail_keeps_quiet_stream_cursor_and_binary_payload(mock_create, t
     ]
     text, binary = list(RecordReader(conf.output))
     assert text.fields["v"] == "text"
-    assert Player._prepare_fields(MagicMock(), binary)["v"] == bytes.fromhex("ffd8ffd9")  # noqa: SLF001
+    assert binary.fields["v"] == bytes.fromhex("ffd8ffd9")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import signal
 import threading
 import time
 from datetime import UTC, datetime
@@ -20,25 +19,32 @@ from boomrdbox.io import (
     parse_stream_configs,
 )
 from boomrdbox.models import MessageID, RecordConf, StreamRecord
+from boomrdbox.runtime import StreamRuntime
 
 if TYPE_CHECKING:
-    from types import FrameType
+    from collections.abc import Callable
+    from contextlib import ExitStack
+
+    from boomrdbox.models import RedisConf
 
 
-class Recorder:
+class Recorder(StreamRuntime):
     """Records Redis stream messages to a msgpack file."""
 
-    def __init__(self, conf: RecordConf) -> None:
+    def __init__(
+        self,
+        conf: RecordConf,
+        *,
+        client_factory: Callable[[RedisConf], redis_lib.Redis[bytes]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         """Initialize with recorder configuration."""
+        super().__init__(client_factory or create_redis)
+        self._clock = clock
         self._conf = conf
         self._stream_configs = parse_stream_configs(list(conf.streams.streams))
-        self._running = False
-        self._stop_event = threading.Event()
         self._rotate_flag = threading.Event()
-        self._redis: redis_lib.Redis[bytes] | None = None
         self._sub_thread: threading.Thread | None = None
-        self._client: redis_lib.Redis[bytes] | None = None
-        self._tunnel: Any = None
         self._progress: tqdm[Any] | None = None
         logger.debug(
             f"Recorder: output={conf.output},"
@@ -46,13 +52,6 @@ class Recorder:
             f" duration={conf.max_duration},"
             f" size_mb={conf.max_size_mb}",
         )
-
-    def _handle_signal(self, _signum: int, _frame: FrameType | None) -> None:
-        if not self._running:
-            raise KeyboardInterrupt
-        logger.info("Shutdown signal received, stopping...")
-        self._running = False
-        self._stop_event.set()
 
     def _subscribe_rotation(self, client: redis_lib.Redis[bytes]) -> None:
         """Watch for rotation signals via Redis SUBSCRIBE."""
@@ -63,13 +62,12 @@ class Recorder:
         def _listener() -> None:
             while self._running:
                 try:
-                    pubsub = client.pubsub()
-                    pubsub.subscribe(rotate_key)
-                    for message in pubsub.listen():  # type: ignore[no-untyped-call]
-                        if not self._running:
-                            break
-                        if message["type"] == "message":
-                            self._rotate_flag.set()
+                    with client.pubsub() as pubsub:
+                        pubsub.subscribe(rotate_key)
+                        while self._running:
+                            message = pubsub.get_message(timeout=0.25)
+                            if message and message["type"] == "message":
+                                self._rotate_flag.set()
                 except redis_lib.exceptions.RedisError:
                     if not self._running:
                         break
@@ -86,14 +84,10 @@ class Recorder:
 
     def run(self) -> None:
         """Run the recording loop until signal or limits reached."""
-        self._running = True
-        self._stop_event.clear()
+        with self._session() as stack:
+            self._record(stack)
 
-        original_sigint = signal.getsignal(signal.SIGINT)
-        original_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
-
+    def _record(self, stack: ExitStack) -> None:
         if self._conf.instance is not None:
             inst = get_instance(self._conf.instance)
             if inst is None:
@@ -102,18 +96,18 @@ class Recorder:
                     " Run 'boomrdbox setup list' to see configured instances."
                 )
                 raise ValueError(msg)
-            self._client, self._tunnel = create_tunneled_redis(inst)
+            self._client, tunnel = create_tunneled_redis(inst)
+            if tunnel is not None:
+                stack.callback(tunnel.stop)
             logger.info(f"Using read instance {self._conf.instance!r}")
         else:
-            self._client = create_redis(self._conf.redis)
+            self._client = self._client_factory(self._conf.redis)
+        stack.callback(self._client.close)
         self._client.ping()
         host = self._conf.redis.host
         port = self._conf.redis.port
         if self._conf.instance is None:
             logger.info(f"Connected to Redis at {host}:{port}")
-        self._redis = self._client
-
-        self._subscribe_rotation(self._client)
 
         stream_keys = {sc.key: sc for sc in self._stream_configs}
         if not stream_keys:
@@ -124,7 +118,11 @@ class Recorder:
 
         last_ids = self._starting_cursors(self._client, stream_keys)
 
-        start_time = time.monotonic()
+        self._rotate_flag.clear()
+        self._subscribe_rotation(self._client)
+        if self._sub_thread is not None:
+            stack.callback(self._sub_thread.join, timeout=5.0)
+        start_time = self._clock()
 
         with RecordWriter(self._conf.output) as writer:
             self._progress = tqdm(
@@ -143,18 +141,8 @@ class Recorder:
             finally:
                 self._progress.close()
                 self._progress = None
-                signal.signal(signal.SIGINT, original_sigint)
-                signal.signal(signal.SIGTERM, original_sigterm)
-                self._running = False
-                self._stop_event.set()
-                if self._tunnel is not None:
-                    try:
-                        self._tunnel.stop()
-                    except Exception:  # noqa: BLE001
-                        logger.debug("Failed to stop SSH tunnel cleanly")
-                    self._tunnel = None
 
-        total_elapsed = time.monotonic() - start_time
+        total_elapsed = self._clock() - start_time
         logger.info(
             f"Recording complete: {writer.count} messages in {total_elapsed:.1f}s, file: {writer.path}",
         )
@@ -185,7 +173,7 @@ class Recorder:
         """
         max_duration = self._conf.max_duration
         if max_duration is not None:
-            elapsed = time.monotonic() - start_time
+            elapsed = self._clock() - start_time
             if elapsed >= max_duration:
                 logger.info(f"Max duration {max_duration:.1f}s reached")
                 return True
@@ -227,7 +215,7 @@ class Recorder:
 
             self._maybe_rotate(writer)
 
-            now = time.monotonic()
+            now = self._clock()
             if now - last_status_time >= status_interval:
                 elapsed = now - start_time
                 elapsed_min = int(elapsed // 60)

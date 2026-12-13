@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import time
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -61,6 +62,7 @@ class SshTunnel:
             self._proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self._proc.kill()
+            self._proc.wait()
 
 
 def _wait_for_port(port: int, timeout: float = 10.0) -> None:
@@ -77,7 +79,7 @@ def _wait_for_port(port: int, timeout: float = 10.0) -> None:
 
 def create_tunneled_redis(
     conf: ReadInstanceConf,
-) -> tuple[redis.Redis[bytes], Any]:
+) -> tuple[redis.Redis[bytes], SshTunnel | None]:
     """Create a Redis client, optionally through an SSH tunnel.
 
     Returns (redis_client, tunnel_or_none). The caller must close the tunnel
@@ -111,29 +113,28 @@ def create_tunneled_redis(
             stderr=subprocess.PIPE,
         )
 
-        try:
-            _wait_for_port(local_port)
-        except TimeoutError:
-            proc.kill()
-            stderr = (proc.stderr.read() if proc.stderr else b"").decode(
-                errors="replace",
-            )
-            msg = f"SSH tunnel failed to start. stderr: {stderr}\nTry running manually: {' '.join(cmd)}"
-            raise RuntimeError(msg) from None
-
         tunnel = SshTunnel(proc, local_port)
-        logger.info(
-            f"SSH tunnel established: localhost:{local_port}"
-            f" -> {remote}"
-            f" via {conf.ssh_tunnel.ssh_host}:{conf.ssh_tunnel.ssh_port}",
-        )
-        client = redis.Redis(
-            host="127.0.0.1",
-            port=local_port,
-            db=conf.redis.db,
-            password=conf.redis.password,
-            decode_responses=False,
-        )
+        with ExitStack() as startup:
+            startup.callback(tunnel.stop)
+            try:
+                _wait_for_port(local_port)
+            except TimeoutError:
+                proc.kill()
+                proc.wait()
+                startup.pop_all()
+                stderr = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
+                msg = f"SSH tunnel failed to start. stderr: {stderr}\nTry running manually: {' '.join(cmd)}"
+                raise RuntimeError(msg) from None
+
+            logger.info(f"SSH tunnel established: localhost:{local_port} -> {remote}")
+            client = redis.Redis(
+                host="127.0.0.1",
+                port=local_port,
+                db=conf.redis.db,
+                password=conf.redis.password,
+                decode_responses=False,
+            )
+            startup.pop_all()
         return client, tunnel
     return create_redis(conf.redis), None
 

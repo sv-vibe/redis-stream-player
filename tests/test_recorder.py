@@ -340,3 +340,29 @@ def test_record_tail_keeps_quiet_stream_cursor_and_binary_payload(mock_create, t
     text, binary = list(RecordReader(conf.output))
     assert text.fields["v"] == "text"
     assert binary.fields["v"] == bytes.fromhex("ffd8ffd9")
+
+
+@patch("boomrdbox.recorder.create_tunneled_redis")
+@patch("boomrdbox.recorder.get_instance")
+def test_failed_ping_releases_client_before_tunnel(get_instance, connect, tmp_path):
+    get_instance.return_value = ReadInstanceConf(name="staging", redis=RedisConf())
+    client, tunnel = MagicMock(), MagicMock()
+    released = []
+    client.close.side_effect = lambda: released.append("client")
+    tunnel.stop.side_effect = lambda: released.append("tunnel")
+    client.ping.side_effect = OSError("offline")
+    connect.return_value = client, tunnel
+    signals = (signal.SIGINT, signal.SIGTERM)
+    before = [signal.getsignal(sig) for sig in signals]
+    with pytest.raises(OSError, match="offline"):
+        Recorder(_make_record_conf(tmp_path, instance="staging")).run()
+    assert released == ["client", "tunnel"]
+    assert [signal.getsignal(sig) for sig in signals] == before
+
+
+def test_record_duration_uses_injected_clock(tmp_path):
+    client = MagicMock()
+    clock = iter([0.0, 1.0, 1.0])
+    Recorder(_make_record_conf(tmp_path, max_duration=1), client_factory=lambda _: client, clock=clock.__next__).run()
+    client.xread.assert_not_called()
+    client.close.assert_called_once()

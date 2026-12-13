@@ -294,7 +294,7 @@ def test_tail_records_a_previously_empty_stream_after_timeout(record_redis, tmp_
     record_redis.xadd(active, {"v": "old"}, id="100-0")
     conf = _record_conf(tmp_path, streams=StreamsConf(streams=[active, quiet]), from_beginning=False, max_duration=2)
     read = record_redis.xread
-    results = []
+    results: list[Any] = []
 
     def xread(**kwargs):
         if not results:

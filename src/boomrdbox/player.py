@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import queue
-import signal
 import threading
-import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -25,11 +23,15 @@ from boomrdbox.models import (
     StreamRecord,
     UnsafePlayTargetError,
 )
+from boomrdbox.runtime import StreamRuntime
 
 if TYPE_CHECKING:
-    from types import FrameType
+    from collections.abc import Callable
+    from contextlib import ExitStack
 
     import redis as redis_lib
+
+    from boomrdbox.models import RedisConf
 
 
 def validate_play_target(host: str, allowed_hosts: list[str]) -> None:
@@ -66,17 +68,22 @@ class _PreparedRecord:
     xadd_fields: dict[str, str | bytes]
 
 
-class Player:
+class Player(StreamRuntime):
     """Replays recorded Redis stream messages."""
 
-    def __init__(self, conf: PlayConf) -> None:
+    def __init__(
+        self,
+        conf: PlayConf,
+        *,
+        client_factory: Callable[[RedisConf], redis_lib.Redis[bytes]] | None = None,
+        wait: Callable[[float], bool] | None = None,
+    ) -> None:
         """Initialize with player configuration."""
+        super().__init__(client_factory or create_redis)
+        self._wait = wait or self._stop_event.wait
         self._conf = conf
         self._exclude_streams: set[str] = set(conf.exclude_streams)
         self._rename_streams: dict[str, str] = dict(conf.rename_streams)
-        self._running = False
-        self._stop_event = threading.Event()
-        self._client: redis_lib.Redis[bytes] | None = None
         self._progress: tqdm[Any] | None = None
         logger.debug(
             f"Player config: input={conf.input},"
@@ -85,13 +92,6 @@ class Player:
             f" batch_size={conf.batch_size},"
             f" prefetch={conf.prefetch}",
         )
-
-    def _handle_signal(self, _signum: int, _frame: FrameType | None) -> None:
-        if not self._running:
-            raise KeyboardInterrupt
-        logger.info("Shutdown signal received, stopping...")
-        self._running = False
-        self._stop_event.set()
 
     def _prepare_fields(
         self,
@@ -103,6 +103,19 @@ class Player:
             key = k if isinstance(k, str) else str(k)
             xadd_fields[key] = v if isinstance(v, (str, bytes)) else str(v)
         return xadd_fields
+
+    def _enqueue(
+        self,
+        q: queue.Queue[tuple[list[_PreparedRecord], _BatchMeta] | None],
+        item: tuple[list[_PreparedRecord], _BatchMeta] | None,
+    ) -> None:
+        """Avoid a stranded producer if the consumer exits with a full queue."""
+        while not self._stop_event.is_set():
+            try:
+                q.put(item, timeout=0.1)
+            except queue.Full:
+                continue
+            return
 
     def _producer_loop(
         self,
@@ -135,7 +148,7 @@ class Player:
                     if first_ms is None:
                         first_ms = batch[0].message_id.ms
                     last_ms = max(last_ms, batch[-1].message_id.ms)
-                    q.put((prepared, _BatchMeta(first_ms=first_ms, last_ms=last_ms)))
+                    self._enqueue(q, (prepared, _BatchMeta(first_ms=first_ms, last_ms=last_ms)))
                     batch = []
 
             if batch and not self._stop_event.is_set():
@@ -151,26 +164,23 @@ class Player:
                 if first_ms is None:
                     first_ms = batch[0].message_id.ms
                 last_ms = max(last_ms, batch[-1].message_id.ms)
-                q.put((prepared, _BatchMeta(first_ms=first_ms, last_ms=last_ms)))
+                self._enqueue(q, (prepared, _BatchMeta(first_ms=first_ms, last_ms=last_ms)))
         except (msgpack.UnpackValueError, OSError, KeyError, TypeError):
             logger.exception("Producer thread error")
         finally:
-            q.put(None)
+            self._enqueue(q, None)
 
     def run(self) -> None:
         """Run the player, replaying all records from the file."""
         allowed_hosts = load_allowed_play_hosts()
         validate_play_target(self._conf.redis.host, allowed_hosts)
 
-        self._running = True
-        self._stop_event.clear()
+        with self._session() as stack:
+            self._play(stack)
 
-        original_sigint = signal.getsignal(signal.SIGINT)
-        original_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
-
-        self._client = create_redis(self._conf.redis)
+    def _play(self, stack: ExitStack) -> None:
+        self._client = self._client_factory(self._conf.redis)
+        stack.callback(self._client.close)
         self._client.ping()
         logger.info(
             f"Connected to Redis at {self._conf.redis.host}:{self._conf.redis.port}",
@@ -189,6 +199,7 @@ class Player:
             bar_format="{desc}: {postfix} [{bar:30}] {percentage:3.0f}%",
             disable=False,
         )
+        stack.callback(self._progress.close)
         self._progress.set_postfix_str("--.--.---- --:--:-- / --.--.---- --:--:--")
 
         q: queue.Queue[tuple[list[_PreparedRecord], _BatchMeta] | None] = queue.Queue(
@@ -200,44 +211,33 @@ class Player:
             daemon=True,
         )
         producer.start()
+        stack.callback(producer.join, timeout=5.0)
 
         prev_msg_id: MessageID | None = None
-        prev_mono: float | None = None
         replayed = 0
 
-        try:
-            while self._running:
-                try:
-                    item = q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
+        while self._running:
+            try:
+                item = q.get(timeout=0.5)
+            except queue.Empty:
+                continue
 
-                if item is None:
-                    break
+            if item is None:
+                break
 
-                batch, meta = item
-                self._replay_batch(batch, prev_msg_id, prev_mono)
-                if batch:
-                    prev_msg_id = batch[-1].message_id
-                    prev_mono = time.monotonic()
-                replayed += len(batch)
+            batch, meta = item
+            self._replay_batch(batch, prev_msg_id)
+            if batch:
+                prev_msg_id = batch[-1].message_id
+            replayed += len(batch)
 
-                current_ms = batch[-1].message_id.ms if batch else meta.first_ms
-                elapsed_ms = current_ms - meta.first_ms
-                total_ms = meta.last_ms - meta.first_ms
-                self._progress.n = elapsed_ms
-                self._progress.total = max(total_ms, 1)
-                self._progress.set_postfix_str(f"{_format_utc_ms(current_ms)} / {_format_utc_ms(meta.last_ms)}")
-                self._progress.refresh()
-
-        finally:
-            self._stop_event.set()
-            producer.join(timeout=5.0)
-            self._progress.close()
-            self._progress = None
-            signal.signal(signal.SIGINT, original_sigint)
-            signal.signal(signal.SIGTERM, original_sigterm)
-            self._running = False
+            current_ms = batch[-1].message_id.ms if batch else meta.first_ms
+            elapsed_ms = current_ms - meta.first_ms
+            total_ms = meta.last_ms - meta.first_ms
+            self._progress.n = elapsed_ms
+            self._progress.total = max(total_ms, 1)
+            self._progress.set_postfix_str(f"{_format_utc_ms(current_ms)} / {_format_utc_ms(meta.last_ms)}")
+            self._progress.refresh()
 
         logger.info(f"Playback complete: {replayed} messages replayed")
 
@@ -260,7 +260,6 @@ class Player:
         self,
         batch: list[_PreparedRecord],
         prev_msg_id: MessageID | None,
-        prev_mono: float | None,
     ) -> None:
         """Replay a batch of prepared records with timing."""
         assert self._client is not None  # noqa: S101
@@ -271,7 +270,6 @@ class Player:
         logger.debug(f"Replaying batch of {len(batch)} records")
 
         local_prev_id = prev_msg_id
-        local_prev_mono = prev_mono
 
         pipe = client.pipeline(transaction=False)
         pipe_count = 0
@@ -281,7 +279,7 @@ class Player:
             if not self._running:
                 break
 
-            if local_prev_id is not None and local_prev_mono is not None:
+            if local_prev_id is not None:
                 delta_ms = record.message_id.ms - local_prev_id.ms
                 if delta_ms > 0:
                     delay = min((delta_ms / 1000.0) / speed, max_delay)
@@ -296,7 +294,7 @@ class Player:
                             pipe_count = 0
                             pipe_meta = []
 
-                        if self._stop_event.wait(timeout=delay):
+                        if self._wait(delay):
                             break
 
             pipe.xadd(record.stream_name, record.xadd_fields, id="*")
@@ -304,7 +302,6 @@ class Player:
             pipe_count += 1
 
             local_prev_id = record.message_id
-            local_prev_mono = time.monotonic()
 
         # Flush remaining commands
         if pipe_count > 0:

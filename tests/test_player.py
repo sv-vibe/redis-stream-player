@@ -1,5 +1,6 @@
 """Tests for the Player."""
 
+import signal
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -269,3 +270,16 @@ class TestPlayTargetValidation:
     def test_rejects_fqdn(self) -> None:
         with pytest.raises(UnsafePlayTargetError):
             validate_play_target("prod.redis.corp.net", ["redis"])
+
+
+@patch("boomrdbox.player.load_allowed_play_hosts", return_value=["localhost"])
+def test_failed_ping_restores_handlers_and_closes_player(_hosts, tmp_path):
+    client = MagicMock()
+    client.ping.side_effect = OSError("offline")
+    player = Player(_make_play_conf(str(tmp_path / "input")), client_factory=lambda _: client)
+    signals = (signal.SIGINT, signal.SIGTERM)
+    before = [signal.getsignal(sig) for sig in signals]
+    with pytest.raises(OSError, match="offline"):
+        player.run()
+    client.close.assert_called_once_with()
+    assert [signal.getsignal(sig) for sig in signals] == before

@@ -56,7 +56,7 @@ Layered imports, enforced by import-linter (`[tool.importlinter]` in `pyproject.
 ```
 boomrdbox.cli                                              <- entry point
 boomrdbox._config | .recorder | .player | .tools | .tui     <- application
-boomrdbox.io | .instances                                  <- infrastructure
+boomrdbox.io | .instances | .runtime                                  <- infrastructure
 boomrdbox.models                                           <- domain (no imports of other layers)
 ```
 

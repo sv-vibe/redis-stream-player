@@ -117,7 +117,7 @@ type = "layers"
 layers = [
     "boomrdbox.cli",
     "boomrdbox._config | boomrdbox.recorder | boomrdbox.player | boomrdbox.tools | boomrdbox.tui",
-    "boomrdbox.io | boomrdbox.instances",
+    "boomrdbox.io | boomrdbox.instances | boomrdbox.runtime",
     "boomrdbox.models",
 ]
 
@@ -127,6 +127,7 @@ type = "forbidden"
 source_modules = ["boomrdbox.models"]
 forbidden_modules = [
     "boomrdbox.io",
+    "boomrdbox.runtime",
     "boomrdbox.instances",
     "boomrdbox.recorder",
     "boomrdbox.player",

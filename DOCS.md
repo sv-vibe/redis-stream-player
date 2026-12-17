@@ -135,6 +135,6 @@ GitHub Issues in `sv-vibe/redis-stream-player` hold active work; GitHub PRs deli
 ## History
 
 The full pre-compression documents are in git at commit `40abd97`; read one with
-`git show 40abd97:<path>`. Removed paths: `agent.md`, `INFRA_MIGRATION.md`,
+`git show 40abd97:<path>`. Removed paths: `INFRA_MIGRATION.md`,
 `docs/agents/issue-tracker.md`, `docs/agents/triage-labels.md`, `.pre-commit-config.yaml`
 (also the previous `AGENTS.md` content, rewritten here).

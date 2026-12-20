@@ -2,8 +2,7 @@
 
 `boomrdbox` records Redis stream messages to msgpack files and replays them. Python package,
 src layout, console script `boomrdbox = "boomrdbox.cli:main"`. Reference material (architecture,
-config contracts, file format, operations, tracker labels): [DOCS.md](DOCS.md). User guide in
-Russian: [README.md](README.md).
+config contracts, file format, operations, tracker labels): [DOCS.md](DOCS.md). See the [user guide](README.md).
 
 ## Layout
 
@@ -141,5 +140,5 @@ Adding a module:
 - Changes to behavior, interfaces, dependencies, security or operational policy need a fresh independent review after integration and verification. Small wording edits may be self-reviewed.
 - Split large work into independent delegated tasks with explicit write ownership and acceptance evidence; delegated agents do not delegate further.
 - Use Conventional Commits. Commit automatic formatting separately from logic. Local commits within the task scope need no approval.
-- README.md is Russian; AGENTS.md and DOCS.md are English. Keep observed counts, timings and deployment status out of both files.
+- README.md is English, with README.ru.md and README.lv.md translations. AGENTS.md and DOCS.md are English. Keep observed counts, timings and deployment status out of both files.
 - Keep machine-specific paths, endpoints and settings in local configuration, not in these files.
